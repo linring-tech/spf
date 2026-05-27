@@ -2,12 +2,12 @@
 
 # API Provider Configuration
 # Choose between "gemini" or "openai" (OpenAI compatible API)
-api_provider: "gemini" # or "gemini"
+api_provider: "openai" # or "gemini"
 
 # Model Configuration
 # Specify the exact model name to use
 # Leave empty to use default model for the provider
-model_name: "" # e.g., "gemini-2.5-flash", "gemini-2.5-pro", "openai/gpt-4.1"
+model_name: "qwen3.5-plus" # e.g., "gemini-2.5-flash", "gemini-2.5-pro", "openai/gpt-4.1"
 
 # Navigation Mode
 adaptive_mode: false # Enable adaptive depth-based movement (true/false)
@@ -17,11 +17,41 @@ command_loop_delay: 0 # seconds between processing cycles
 
 # Movement Configuration
 base_velocity: 2.0 # base velocity in m/s for drone movement (default: 2.0)
+
+
 base_yaw_rate: 30.0 # base yaw rate in degrees/s for rotation (default: 30.0)
 min_command_duration: 2.0 # minimum duration for movement commands in seconds (default: 2.0)
 
 # AirSim Configuration
 camera_name: "0" # Camera name/ID in AirSim
+
+# Depth Estimation / Visualization
+depth_mode: "relative" # "relative" or "metric"
+depth_model_size: "vits" # vits, vitb, or vitl
+depth_metric_dataset: "hypersim" # "hypersim" (indoor) or "vkitti" (outdoor)
+depth_metric_max_depth: 20.0 # metric model output range in meters
+show_depth_window: true # Show live depth visualization window
+depth_loop_delay: 0 # seconds between depth updates
+depth_relative_mode: "larger_is_closer" # set to larger_is_farther if your depth map semantics are reversed
+depth_patch_size: 5 # local patch size used to estimate target depth
+depth_percentile_low: 5 # lower percentile for per-frame depth normalization
+depth_percentile_high: 95 # upper percentile for per-frame depth normalization
+depth_min_projection: 1.0 # nearest projected forward distance in meters or safety clip lower bound
+depth_max_projection: 20.0 # farthest projected forward distance in meters or safety clip upper bound
+depth_projection_scale: 1.0 # global scale factor applied to final projected distance
+depth_projection_bias: 0.0 # global additive bias applied to final projected distance
+depth_metric_clip: true # clip metric depth into the projection range above for safety
+relative_depth_odom_correction_enabled: true # in relative mode, learn a scale factor from odometry and apply it to projected distance
+relative_depth_odom_scale_init: 1.0 # initial relative-depth-to-meters scale before odometry correction converges
+relative_depth_odom_correction_alpha: 0.25 # smoothing for online odometry scale updates; lower is steadier, higher adapts faster
+relative_depth_odom_min_scale: 0.4 # lower bound for learned relative depth scale
+relative_depth_odom_max_scale: 2.5 # upper bound for learned relative depth scale
+relative_depth_odom_min_update_distance: 0.75 # skip odometry scale updates for very short moves
+depth_stop_distance: 0.7 # in adaptive_mode, stop instead of moving forward if target is too close
+goal_stop_enabled: true # stop the closed-loop navigation when the target is reached
+goal_depth_threshold: 1.5 # projected distance threshold for considering the goal reached
+goal_center_tolerance_px: 80 # target must stay near the image center within this many pixels
+goal_hold_frames: 3 # number of consecutive satisfying frames before stopping
 
 # Wind Configuration (NED frame: North, East, Down in m/s)
 wind_x: 0.0 # Wind in North direction (default: 0.0)

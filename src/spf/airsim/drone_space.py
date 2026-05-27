@@ -119,10 +119,27 @@ class AirSimDroneActionSpace(DroneActionSpace):
         # Calculate vertical velocity to maintain correct angle
         if distance_xy > 0.01:
             vz = (-action.dz / distance_xy) * velocity_scale
-            duration = max(distance_xy / velocity_scale, self.min_command_duration)
+            raw_duration = distance_xy / max(velocity_scale, 1e-6)
+            duration = max(raw_duration, self.min_command_duration)
+
+            if raw_duration < self.min_command_duration:
+                target_speed = max(distance_xy / self.min_command_duration, 0.05)
+                scale_ratio = target_speed / max(velocity_scale, 1e-6)
+                vx = target_speed
+                vz *= scale_ratio
+                print(
+                    "[MOVEMENT DEBUG] Short move detected; "
+                    f"reducing speed to preserve distance (vx={vx:.2f}, vz={vz:.2f})"
+                )
         else:
-            vz = 0
-            duration = self.min_command_duration
+            vx = 0
+            raw_duration = abs(action.dz) / max(velocity_scale, 1e-6)
+            duration = max(raw_duration, self.min_command_duration)
+
+            if abs(action.dz) > 0.01:
+                vz = -action.dz / duration
+            else:
+                vz = 0
 
         print(
             f"[MOVEMENT DEBUG] action.dz={action.dz:.3f}, vx={vx:.2f}, vz={vz:.2f}, duration={duration:.2f}s"
@@ -136,6 +153,7 @@ class AirSimDroneActionSpace(DroneActionSpace):
                     "vy": vy,
                     "vz": vz,
                     "duration": duration,
+                    "estimated_distance": total_distance,
                     "yaw_rate": 0,  # No yaw during movement, already rotated
                 },
             )
