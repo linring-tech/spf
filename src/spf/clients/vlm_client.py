@@ -1,6 +1,5 @@
 import os
 import base64
-from google import genai
 from openai import OpenAI
 from openai.types.chat import ChatCompletionUserMessageParam
 from dotenv import load_dotenv
@@ -36,6 +35,8 @@ class VLMClient:
 
     def _init_gemini_client(self):
         """Initialize Gemini client"""
+        from google import genai
+
         api_key = os.getenv('GEMINI_API_KEY')
         if not api_key:
             raise ValueError("GEMINI_API_KEY not found in environment variables")

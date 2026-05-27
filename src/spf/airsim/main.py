@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
 AirSim main module for SPF (See, Point, Fly)
-Uses AirSim API for image capture, depth estimation, and VLM-based command processing
+
+New architecture:
+- Local high-frequency decision agent
+- Low-frequency asynchronous monitor agent
+- Depth runtime for local obstacle-aware control
 """
 
-import os
 import time
 
 import airsim
@@ -12,11 +15,11 @@ import cv2
 import torch
 
 from .controller import AirSimController
-from .depth_runtime import AirSimDepthRuntime, capture_airsim_image
+from .depth_runtime import AirSimDepthRuntime
+from .navigation_runtime import AirSimNavigationRuntime
 
 
 def check_camera_settings(client, camera_name="0"):
-    """Check and display camera settings, provide guidance if resolution is too low."""
     try:
         camera_info = client.simGetCameraInfo(camera_name)
         print("\n=== CAMERA SETTINGS ===")
@@ -63,95 +66,47 @@ def check_camera_settings(client, camera_name="0"):
         return 640, 480, True
 
 
+def _load_config():
+    import yaml
+
+    with open("config_airsim.yaml", "r") as f:
+        return yaml.safe_load(f) or {}
+
+
 def main(args):
-    """Main entrypoint for AirSim mode."""
     if args.test:
-        print("\n=== TEST MODE WITH STATIC IMAGE ===")
-        test_image_path = "frame_airsim_test.jpg"
+        print("AirSim test mode is not yet supported in the dual-agent runtime.")
+        return 1
 
-        if not os.path.exists(test_image_path):
-            print(f"Error: Test image '{test_image_path}' not found")
-            return 1
+    print("\n=== STARTING AIRSIM DUAL-AGENT NAVIGATION ===")
 
-        test_image = cv2.imread(test_image_path)
-
-        config = {}
-        try:
-            import yaml
-
-            with open("config_airsim.yaml", "r") as f:
-                config = yaml.safe_load(f) or {}
-                adaptive_mode = config.get("adaptive_mode", True)
-        except Exception as e:
-            print(f"Config loading failed, using default adaptive mode: {e}")
-            adaptive_mode = True
-
-        image_height, image_width = test_image.shape[:2]
-        print(f"Using test image dimensions: {image_width}x{image_height}")
-
-        client = airsim.MultirotorClient()
-        client.confirmConnection()
-        client.enableApiControl(True)
-        client.armDisarm(True)
-
-        controller = AirSimController(
-            adaptive_mode=adaptive_mode,
-            image_width=image_width,
-            image_height=image_height,
-            config=config,
-        )
-
-        instruction = "navigate through the crane structure safely"
-
-        response = controller.process_spatial_command(
-            test_image, instruction, depth_map=None
-        )
-        print(f"\nAction Response:\n{response}\n")
-
-        controller.stop()
-        return 0
-
-    print("\n=== STARTING DRONE SPATIAL NAVIGATION (AIRSIM) ===")
-
-    config = {}
     try:
-        import yaml
-
-        with open("config_airsim.yaml", "r") as f:
-            config = yaml.safe_load(f) or {}
-            adaptive_mode = config.get("adaptive_mode", True)
-            camera_name = config.get("camera_name", "0")
-            command_loop_delay = config.get("command_loop_delay", 0)
-            depth_mode = config.get("depth_mode", "relative")
-            depth_model_size = config.get("depth_model_size", "vits")
-            depth_metric_dataset = config.get("depth_metric_dataset", "hypersim")
-            depth_metric_max_depth = config.get("depth_metric_max_depth", 20.0)
-            show_depth_window = config.get("show_depth_window", True)
-            depth_loop_delay = config.get("depth_loop_delay", 0.03)
-            print(f"Adaptive Mode: {adaptive_mode}")
-            print(f"Camera Name: {camera_name}")
-            print(f"Command loop delay: {command_loop_delay}s")
-            print(f"Depth mode: {depth_mode}")
-            print(f"Depth model size: {depth_model_size}")
-            if depth_mode == "metric":
-                print(
-                    f"Depth metric dataset: {depth_metric_dataset}, max_depth={depth_metric_max_depth}m"
-                )
+        config = _load_config()
     except Exception as e:
         print(f"Error loading config: {e}")
-        print("Using default configuration")
-        adaptive_mode = True
-        camera_name = "0"
-        command_loop_delay = 0
-        depth_mode = "relative"
-        depth_model_size = "vits"
-        depth_metric_dataset = "hypersim"
-        depth_metric_max_depth = 20.0
-        show_depth_window = True
-        depth_loop_delay = 0.03
+        return 1
+
+    camera_name = config.get("camera_name", "0")
+    depth_model_size = config.get("depth_model_size", "vits")
+    show_depth_window = bool(config.get("show_depth_window", True))
+    show_navigation_debug_window = bool(
+        config.get("show_navigation_debug_window", True)
+    )
+    depth_loop_delay = float(config.get("depth_loop_delay", 0.10))
+    decision_period = float(config.get("decision_period", 1.0 / 30.0))
+    monitor_period_sec = float(config.get("monitor_period_sec", 2.0))
+    depth_mode = "relative"
+
+    print(f"Camera Name: {camera_name}")
+    print(f"Depth Mode: {depth_mode}")
+    print(f"Depth Model Size: {depth_model_size}")
+    print(f"Decision Agent Period: {decision_period:.3f}s")
+    print(f"Monitor Agent Period: {monitor_period_sec:.2f}s")
+    print(f"Navigation Debug Window: {show_navigation_debug_window}")
 
     airsim_controller = None
     depth_runtime = None
+    navigation_runtime = None
     mission_completed = False
 
     try:
@@ -170,7 +125,6 @@ def main(args):
                 return 1
 
         airsim_controller = AirSimController(
-            adaptive_mode=adaptive_mode,
             image_width=image_width,
             image_height=image_height,
             config=config,
@@ -181,84 +135,69 @@ def main(args):
             model_size=depth_model_size,
             device="cuda" if torch.cuda.is_available() else "cpu",
             depth_mode=depth_mode,
-            metric_dataset=depth_metric_dataset,
-            metric_max_depth=depth_metric_max_depth,
             show_window=show_depth_window,
             poll_interval=depth_loop_delay,
         )
         depth_runtime.start()
 
-        if depth_runtime.wait_until_ready(timeout=10.0):
-            print("[Main] Depth runtime initialized and first frame is ready.")
-        else:
+        if not depth_runtime.wait_until_ready(timeout=10.0):
             print("[Main] Warning: depth runtime did not become ready within 10 seconds.")
+        else:
+            print("[Main] Depth runtime initialized and first frame is ready.")
 
-        current_command = input(
-            "\nEnter high-level command (e.g., 'navigate through the center of the crane structure'): "
-        )
+        current_command = input("\nEnter navigation command: ").strip()
+        if not current_command:
+            print("Empty command, exiting.")
+            return 1
 
         print("Starting in 3 seconds...")
         time.sleep(3)
 
         airsim_controller.takeoff()
 
-        print("\nStarting control loop...")
+        navigation_runtime = AirSimNavigationRuntime(
+            controller=airsim_controller,
+            depth_runtime=depth_runtime,
+            config=config,
+            image_width=image_width,
+            image_height=image_height,
+        )
+        navigation_runtime.show_debug_window = show_navigation_debug_window
+        navigation_runtime.initialize_target(current_command)
+        navigation_runtime.start()
+
+        print("\nStarting dual-agent runtime...")
         print("Press Ctrl+C to exit")
-        print("Press E to manually stop navigation and hover")
+        print("Press · to manually stop navigation and hover")
 
         while True:
             if airsim_controller.is_manual_stop_requested():
+                navigation_runtime.notify_manual_stop()
                 mission_completed = True
-                print("[Main] Manual stop requested. Exiting navigation loop.")
+                print("[Main] Manual stop requested. Exiting runtime.")
+                break
+
+            if navigation_runtime.should_stop():
+                mission_completed = True
+                snapshot = navigation_runtime.get_status_snapshot()
+                print(
+                    "[Main] Navigation stop condition reached: "
+                    f"{snapshot['monitor_status']} / {snapshot['monitor_reason']}"
+                )
                 break
 
             if args.debug:
-                print("Waiting for previous actions to complete...")
-                airsim_controller.wait_for_queue_empty(debug=True)
-                print("Action queue empty, processing new frame...")
-            else:
-                airsim_controller.wait_for_queue_empty()
+                snapshot = navigation_runtime.get_status_snapshot()
+                print(
+                    "[Main] tracker="
+                    f"{snapshot['tracker_status']} ({snapshot['tracker_confidence']:.2f}), "
+                    f"monitor={snapshot['monitor_status']}, "
+                    f"decision={snapshot['decision_debug']}, "
+                    f"target_ratio={snapshot['target_visible_ratio']:.3f}, "
+                    f"target_depth={snapshot['target_depth_value']}"
+                )
 
-            if airsim_controller.is_manual_stop_requested():
-                mission_completed = True
-                print("[Main] Manual stop requested after controller wait. Exiting navigation loop.")
-                break
-
-            frame = None
-            depth_map = None
-
-            if depth_runtime:
-                frame, depth_map, _ = depth_runtime.get_latest()
-
-            if frame is None:
-                if args.debug:
-                    print(
-                        "Depth runtime has no cached frame yet, falling back to direct capture."
-                    )
-                frame = capture_airsim_image(client, camera_name)
-                depth_map = None
-
-            if frame is None:
-                print("Error: Failed to capture image from AirSim")
-                time.sleep(1)
-                continue
-
-            response = airsim_controller.process_spatial_command(
-                frame, current_command, depth_map=depth_map
-            )
-            print(f"\nAction Response:\n{response}\n")
-
-            if airsim_controller.is_manual_stop_requested():
-                mission_completed = True
-                print("[Main] Manual stop requested after command processing. Exiting navigation loop.")
-                break
-
-            if airsim_controller.goal_reached:
-                mission_completed = True
-                print("[Main] Goal reached. Exiting navigation loop.")
-                break
-
-            time.sleep(command_loop_delay)
+            time.sleep(0.2)
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
@@ -268,6 +207,8 @@ def main(args):
 
         traceback.print_exc()
     finally:
+        if navigation_runtime is not None:
+            navigation_runtime.stop()
         if depth_runtime is not None:
             depth_runtime.stop()
         if airsim_controller is not None:
