@@ -306,20 +306,22 @@ class AirSimNavigationRuntime:
     def _request_initial_bbox(self, frame, instruction):
         prompt = f"""
 Task: Locate the ONE AND ONLY target described in the instruction.
-Role: Drone target detector, output a tight bounding box for the target.
+Role: Drone target detector, output the target center point and target size.
 
 Instruction: {instruction}
-Image size: width={self.image_width} px, height={self.image_height} px
 
 Rules (STRICT):
 1. Only 1 target, ignore all other objects/background
-2. bbox format must be [x, y, w, h] in PIXELS
-3. x, y are the TOP-LEFT pixel coordinates of the box
-4. w, h are WIDTH and HEIGHT in pixels
-5. x increases left-to-right, y increases top-to-bottom
-6. The box must be as tight as possible with no extra background
-7. Output ONLY this exact JSON: [{{"bbox": [x, y, w, h], "label": "target_name"}}]
-8. No extra text, no explanations
+2. Output the TARGET CENTER as "point": [cx, cy]
+3. Output the TARGET SIZE as "size": [w, h]
+4. All four numbers use a 0-1000 normalized scale
+5. cx: 0-1000 scale (500=center, >500=right, <500=left)
+6. cy: 0-1000 scale (lower values=higher in image/sky)
+7. w: 0-1000 scale relative to image width
+8. h: 0-1000 scale relative to image height
+9. The point must be precisely at the target center, and the size must be as tight as possible
+10. Output ONLY this exact JSON: [{{"point": [cx, cy], "size": [w, h], "label": "target_name"}}]
+11. No extra text, no explanations
 """
 
         response_text = self.vlm_client.generate_response(prompt, frame)
@@ -331,14 +333,26 @@ Rules (STRICT):
         if not data:
             raise ValueError("No bbox returned by initialization VLM")
 
-        bbox_raw = data[0]["bbox"]
+        point_raw = data[0]["point"]
+        size_raw = data[0]["size"]
         target_label = str(data[0].get("label", "")).strip()
-        x, y, w, h = [int(round(float(v))) for v in bbox_raw]
+        cx_norm, cy_norm = [int(round(float(v))) for v in point_raw]
+        w_norm, h_norm = [int(round(float(v))) for v in size_raw]
 
+        cx_norm = max(0, min(cx_norm, 1000))
+        cy_norm = max(0, min(cy_norm, 1000))
+        w_norm = max(1, min(w_norm, 1000))
+        h_norm = max(1, min(h_norm, 1000))
+
+        cx = int((cx_norm / 1000.0) * self.image_width)
+        cy = int((cy_norm / 1000.0) * self.image_height)
+        w = max(10, int((w_norm / 1000.0) * self.image_width))
+        h = max(10, int((h_norm / 1000.0) * self.image_height))
+
+        x = int(round(cx - (w / 2.0)))
+        y = int(round(cy - (h / 2.0)))
         x = max(0, min(x, self.image_width - 1))
         y = max(0, min(y, self.image_height - 1))
-        w = max(10, w)
-        h = max(10, h)
         w = min(w, self.image_width - x)
         h = min(h, self.image_height - y)
 

@@ -5,12 +5,13 @@ api_provider: "openai"
 model_name: "qwen3.5-plus"
 monitor_agent_enabled: true
 monitor_period_sec: 2.0
+monitor_bbox_expand_ratio: 1.8
 
 # AirSim Camera
 camera_name: "0"
 
 # Local Runtime
-decision_period: 0.0333 # high-frequency local decision loop (~30Hz)
+decision_period: 0.02 # high-frequency local decision loop (~30Hz)
 depth_loop_delay: 0.10 # background relative-depth refresh period
 show_depth_window: true
 show_navigation_debug_window: true
@@ -23,7 +24,7 @@ tracker_search_margin_px: 90
 tracker_min_match_score: 0.25
 
 # Local Controller
-local_max_forward_speed: 1.8
+local_max_forward_speed: 0.8
 local_max_vertical_speed: 0.6
 local_max_yaw_rate_deg: 35.0
 local_center_deadband_px: 30

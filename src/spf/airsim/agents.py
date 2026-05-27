@@ -180,6 +180,10 @@ class AirSimMonitorAgent:
         self.config = config
         self.enabled = bool(config.get("monitor_agent_enabled", True))
         self.period = max(float(config.get("monitor_period_sec", 2.0)), 0.5)
+        self.bbox_expand_ratio = max(
+            float(config.get("monitor_bbox_expand_ratio", 1.8)),
+            1.0,
+        )
         self.api_provider = config.get("api_provider", "openai")
         self.model_name = (config.get("model_name") or "").strip()
         self.vlm_client = None
@@ -214,14 +218,15 @@ class AirSimMonitorAgent:
         if bbox is None:
             return "LOST", "no_bbox"
 
-        monitor_image = self._build_monitor_image(frame, bbox, reference_crop)
-        x, y, w, h = bbox.as_xywh()
+        monitor_bbox = self._expand_bbox_for_monitor(frame, bbox)
+        monitor_image = self._build_monitor_image(frame, monitor_bbox, reference_crop)
+        x, y, w, h = monitor_bbox.as_xywh()
         prompt = f"""You are a monitoring agent for drone navigation.
 
 Task:
 - The image contains two panels:
   - LEFT: the original target reference crop from initialization
-  - RIGHT: the current camera frame with the current tracked box drawn in green
+  - RIGHT: the current camera frame with an expanded context box drawn in green around the tracked target
 - Check whether the current tracked box still matches the SAME intended target.
 - You are NOT allowed to return coordinates or boxes.
 - Return exactly one JSON object in the format:
@@ -235,7 +240,13 @@ Current tracked box (pixel xywh): [{x}, {y}, {w}, {h}]
 Decision policy:
 - CONTINUE: the tracked box still matches the same target and flight should continue
 - STOP: the tracked box still matches the target, and the drone appears to have reached it or should stop now
-- LOST: the tracked box no longer matches the same target, or the target is not reliably visible
+- LOST: only use LOST when you are confident the tracked region no longer contains the same target, or the target is truly gone
+
+Important judgment rules:
+- Consider that the target may be very far away and appear much smaller than in the reference crop
+- Consider that small partial occlusion is allowed
+- If the target is still plausibly present but distant, tiny, blurry, or partly occluded, prefer CONTINUE instead of LOST
+- Only return LOST when the target identity is clearly wrong or the target is clearly absent
 """
 
         response_text = self.vlm_client.generate_response(prompt, monitor_image)
@@ -254,13 +265,35 @@ Decision policy:
             print(response_text)
             return "LOST", "invalid_monitor_response"
 
+    def _expand_bbox_for_monitor(self, frame, bbox: BoundingBox):
+        height, width = frame.shape[:2]
+        x, y, w, h = bbox.as_xywh()
+        cx, cy = bbox.center()
+
+        expanded_w = max(1, int(round(w * self.bbox_expand_ratio)))
+        expanded_h = max(1, int(round(h * self.bbox_expand_ratio)))
+        expanded_x = int(round(cx - expanded_w / 2.0))
+        expanded_y = int(round(cy - expanded_h / 2.0))
+
+        expanded_x = max(0, min(expanded_x, width - 1))
+        expanded_y = max(0, min(expanded_y, height - 1))
+        expanded_w = min(expanded_w, width - expanded_x)
+        expanded_h = min(expanded_h, height - expanded_y)
+
+        return BoundingBox(
+            x=expanded_x,
+            y=expanded_y,
+            w=max(1, expanded_w),
+            h=max(1, expanded_h),
+        )
+
     def _build_monitor_image(self, frame, bbox: BoundingBox, reference_crop):
         annotated = frame.copy()
         x, y, w, h = bbox.as_xywh()
         cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 3)
         cv2.putText(
             annotated,
-            "Current tracked box",
+            "Monitor context box",
             (max(10, x), max(30, y - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.8,
