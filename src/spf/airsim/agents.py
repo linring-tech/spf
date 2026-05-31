@@ -55,6 +55,12 @@ class SharedNavigationState:
     safe_yaw_rate: float = 0.0
     decision_debug: str = "idle"
     last_seen_yaw_hint_deg: float = 0.0
+    stop_reason: str = "none"
+    altitude_hold_target_z: Optional[float] = None
+    tracker_failure_count: int = 0
+    smoothed_forward_scale: float = 0.45
+    smoothed_yaw_bias_deg: float = 0.0
+    smoothed_vertical_bias: float = 0.0
     initialized_once: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -350,12 +356,59 @@ class AirSimDecisionAgent:
         )
         self.search_yaw_rate_deg = float(config.get("local_search_yaw_rate_deg", 20.0))
         self.search_direction = 1.0
+        self.depth_relative_mode = str(config.get("depth_relative_mode", "larger_is_closer"))
+        self.depth_band_top_ratio = float(config.get("depth_band_top_ratio", 0.28))
+        self.depth_band_bottom_ratio = float(config.get("depth_band_bottom_ratio", 0.82))
+        self.depth_far_percentile = float(config.get("depth_far_percentile", 75.0))
+        self.depth_near_threshold = float(config.get("depth_near_threshold", 0.32))
+        self.avoidance_min_forward_scale = float(config.get("avoidance_min_forward_scale", 0.22))
+        self.avoidance_clear_forward_scale = float(config.get("avoidance_clear_forward_scale", 0.85))
+        self.avoidance_turn_gain = float(config.get("avoidance_turn_gain", 0.85))
+        self.avoidance_vertical_gain = float(config.get("avoidance_vertical_gain", 0.70))
+        self.avoidance_vertical_activation = float(config.get("avoidance_vertical_activation", 0.18))
+        self.target_yaw_mix = float(config.get("target_yaw_mix", 0.65))
+        self.target_forward_mix = float(config.get("target_forward_mix", 0.35))
+        self.upward_clear_bias = float(config.get("upward_clear_bias", 0.06))
+        self.downward_clear_bias = float(config.get("downward_clear_bias", -0.02))
+        self.command_smoothing_alpha = float(config.get("command_smoothing_alpha", 0.35))
+        self.forward_scale_decel_limit = float(config.get("forward_scale_decel_limit", 0.12))
+        self.forward_scale_accel_limit = float(config.get("forward_scale_accel_limit", 0.18))
+        self.yaw_bias_smoothing_alpha = float(config.get("yaw_bias_smoothing_alpha", 0.45))
+        self.vertical_bias_smoothing_alpha = float(config.get("vertical_bias_smoothing_alpha", 0.40))
+        self.target_proximity_slowdown_threshold = float(
+            config.get("target_proximity_slowdown_threshold", 0.72)
+        )
+        self.target_proximity_stop_threshold = float(
+            config.get("target_proximity_stop_threshold", 0.90)
+        )
+        self.target_stop_min_ratio = float(
+            config.get("target_stop_min_ratio", 0.005)
+        )
+        self.target_stop_max_center_offset_ratio = float(
+            config.get("target_stop_max_center_offset_ratio", 0.40)
+        )
+        self.target_depth_global_low_percentile = float(
+            config.get("target_depth_global_low_percentile", 55.0)
+        )
+        self.target_depth_global_high_percentile = float(
+            config.get("target_depth_global_high_percentile", 92.0)
+        )
+        self.target_depth_ratio_cap = float(config.get("target_depth_ratio_cap", 3.0))
+        self.target_depth_context_scale = float(
+            config.get("target_depth_context_scale", 1.8)
+        )
+        self.target_depth_sample_percentile = float(
+            config.get("target_depth_sample_percentile", 78.0)
+        )
 
     def compute_command(self, state: SharedNavigationState, depth_map):
         with state.lock:
             bbox = state.current_bbox
             tracker_status = state.tracker_status
             monitor_status = state.monitor_status
+            prev_forward_scale = state.smoothed_forward_scale
+            prev_yaw_bias_deg = state.smoothed_yaw_bias_deg
+            prev_vertical_bias = state.smoothed_vertical_bias
 
         if monitor_status == "STOP":
             return self._make_command("monitor_stop", 0.0, 0.0, 0.0)
@@ -365,99 +418,354 @@ class AirSimDecisionAgent:
 
         target_ratio = bbox.area() / float(max(self.image_width * self.image_height, 1))
         target_depth = self._sample_bbox_depth(depth_map, bbox)
+        target_proximity = self._estimate_target_proximity(depth_map, bbox, target_depth)
 
         if target_ratio >= self.target_stop_ratio:
             return self._make_command("local_stop_bbox_ratio", 0.0, 0.0, 0.0)
 
-        target_cx, target_cy = bbox.center()
+        target_cx, _ = bbox.center()
         image_cx = self.image_width / 2.0
-        image_cy = self.image_height / 2.0
         dx = target_cx - image_cx
-        dy = target_cy - image_cy
+        target_center_offset_norm = abs(dx) / max(image_cx, 1.0)
 
-        yaw_rate = 0.0
+        if (
+            target_proximity["score"] is not None
+            and target_ratio >= self.target_stop_min_ratio
+            and target_center_offset_norm <= self.target_stop_max_center_offset_ratio
+            and target_proximity["score"] >= self.target_proximity_stop_threshold
+        ):
+            return self._make_command(
+                "local_stop_target_proximity",
+                0.0,
+                0.0,
+                0.0,
+                target_ratio=target_ratio,
+                target_depth=target_depth,
+                target_proximity=target_proximity["score"],
+                target_depth_ratio=target_proximity["ratio"],
+                target_center_offset_norm=target_center_offset_norm,
+            )
+
+        avoidance = self._compute_directional_avoidance(depth_map, bbox)
+        raw_forward_scale = self._apply_target_proximity_slowdown(
+            avoidance["forward_scale"],
+            target_proximity["score"],
+            target_center_offset_norm,
+        )
+        forward_scale = self._smooth_forward_scale(prev_forward_scale, raw_forward_scale)
+        yaw_bias_deg = self._smooth_value(
+            prev_yaw_bias_deg,
+            avoidance["yaw_bias_deg"],
+            self.yaw_bias_smoothing_alpha,
+        )
+        vertical_bias = self._smooth_value(
+            prev_vertical_bias,
+            avoidance["vertical_bias"],
+            self.vertical_bias_smoothing_alpha,
+        )
+
+        with state.lock:
+            state.smoothed_forward_scale = forward_scale
+            state.smoothed_yaw_bias_deg = yaw_bias_deg
+            state.smoothed_vertical_bias = vertical_bias
+
+        target_yaw_rate = 0.0
         if abs(dx) > self.center_deadband_px:
-            yaw_rate = clamp(
+            target_yaw_rate = clamp(
                 (dx / image_cx) * self.max_yaw_rate_deg,
                 -self.max_yaw_rate_deg,
                 self.max_yaw_rate_deg,
             )
 
-        vz = 0.0
-        if abs(dy) > self.center_deadband_px:
-            vz = clamp(
-                (dy / image_cy) * self.max_vertical_speed,
+        yaw_rate = clamp(
+            self.target_yaw_mix * target_yaw_rate + yaw_bias_deg,
+            -self.max_yaw_rate_deg,
+            self.max_yaw_rate_deg,
+        )
+        forward_speed = self.max_forward_speed * clamp(
+            self.target_forward_mix + (1.0 - self.target_forward_mix) * forward_scale,
+            self.avoidance_min_forward_scale,
+            1.0,
+        )
+        vz = clamp(
+            vertical_bias,
+            -self.max_vertical_speed,
+            self.max_vertical_speed,
+        )
+
+        return self._make_command(
+            "track_target_depth_grid",
+            forward_speed,
+            vz,
+            yaw_rate,
+            target_ratio=target_ratio,
+            target_depth=target_depth,
+            target_proximity=target_proximity["score"],
+            target_depth_ratio=target_proximity["ratio"],
+            target_center_offset_norm=target_center_offset_norm,
+            center_clearance=avoidance["center_clearance"],
+            left_clearance=avoidance["left_clearance"],
+            right_clearance=avoidance["right_clearance"],
+            upper_clearance=avoidance["upper_clearance"],
+            lower_clearance=avoidance["lower_clearance"],
+            horizontal_bias=avoidance["horizontal_bias"],
+            vertical_bias=vertical_bias,
+            raw_vertical_bias=avoidance["vertical_bias"],
+            raw_forward_scale=raw_forward_scale,
+            forward_scale=forward_scale,
+            grid_scores=avoidance["grid_scores_text"],
+        )
+
+    def _compute_directional_avoidance(self, depth_map, bbox):
+        if depth_map is None:
+            return {
+                "forward_scale": 0.45,
+                "yaw_bias_deg": 0.0,
+                "vertical_bias": 0.0,
+                "center_clearance": 0.0,
+                "left_clearance": 0.0,
+                "right_clearance": 0.0,
+                "upper_clearance": 0.0,
+                "lower_clearance": 0.0,
+                "horizontal_bias": 0.0,
+                "grid_scores_text": "no_depth",
+            }
+
+        height, width = depth_map.shape[:2]
+        band_top = int(height * self.depth_band_top_ratio)
+        band_bottom = int(height * self.depth_band_bottom_ratio)
+        depth_band = depth_map[band_top:band_bottom, :]
+        if depth_band.size == 0:
+            return {
+                "forward_scale": 0.35,
+                "yaw_bias_deg": 0.0,
+                "vertical_bias": 0.0,
+                "center_clearance": 0.0,
+                "left_clearance": 0.0,
+                "right_clearance": 0.0,
+                "upper_clearance": 0.0,
+                "lower_clearance": 0.0,
+                "horizontal_bias": 0.0,
+                "grid_scores_text": "empty_band",
+            }
+
+        safety_map = self._build_safety_map(depth_band)
+        grid_rows = np.array_split(safety_map, 3, axis=0)
+        grid_scores = []
+        for row in grid_rows:
+            col_scores = []
+            for cell in np.array_split(row, 3, axis=1):
+                col_scores.append(self._compute_cell_clearance(cell))
+            grid_scores.append(col_scores)
+
+        grid_scores = np.array(grid_scores, dtype=np.float32)
+        left_clearance = float(np.mean(grid_scores[:, 0]))
+        center_clearance = float(np.mean(grid_scores[:, 1]))
+        right_clearance = float(np.mean(grid_scores[:, 2]))
+        upper_clearance = float(np.mean(grid_scores[0, :])) + self.upward_clear_bias
+        lower_clearance = float(np.mean(grid_scores[2, :])) + self.downward_clear_bias
+
+        target_cx, _ = bbox.center()
+        target_norm = clamp(target_cx / max(width - 1, 1), 0.0, 1.0)
+        target_offset_norm = (target_norm - 0.5) * 2.0
+
+        horizontal_diff = right_clearance - left_clearance
+        blockage = clamp(
+            (self.obstacle_block_threshold - center_clearance)
+            / max(self.obstacle_block_threshold, 1e-6),
+            0.0,
+            1.0,
+        )
+        yaw_bias_deg = clamp(
+            (horizontal_diff - 0.45 * target_offset_norm)
+            * self.max_yaw_rate_deg
+            * self.avoidance_turn_gain
+            * max(blockage, 0.25),
+            -self.max_yaw_rate_deg * 0.75,
+            self.max_yaw_rate_deg * 0.75,
+        )
+
+        forward_scale = clamp(
+            self.avoidance_min_forward_scale
+            + center_clearance * (self.avoidance_clear_forward_scale - self.avoidance_min_forward_scale),
+            self.avoidance_min_forward_scale,
+            1.0,
+        )
+
+        vertical_bias = 0.0
+        vertical_diff = upper_clearance - lower_clearance
+        if blockage > self.avoidance_vertical_activation:
+            vertical_bias = clamp(
+                -vertical_diff
+                * self.max_vertical_speed
+                * self.avoidance_vertical_gain
+                * blockage,
                 -self.max_vertical_speed,
                 self.max_vertical_speed,
             )
 
-        obstacle_scale, safe_turn = self._compute_obstacle_avoidance(depth_map, bbox)
-        forward_speed = self.max_forward_speed * obstacle_scale
-        yaw_rate += safe_turn
-        yaw_rate = clamp(yaw_rate, -self.max_yaw_rate_deg, self.max_yaw_rate_deg)
+        return {
+            "forward_scale": forward_scale,
+            "yaw_bias_deg": yaw_bias_deg,
+            "vertical_bias": vertical_bias,
+            "center_clearance": center_clearance,
+            "left_clearance": left_clearance,
+            "right_clearance": right_clearance,
+            "upper_clearance": upper_clearance,
+            "lower_clearance": lower_clearance,
+            "horizontal_bias": horizontal_diff,
+            "grid_scores_text": "|".join(
+                ",".join(f"{score:.2f}" for score in row) for row in grid_scores
+            ),
+        }
 
-        return self._make_command(
-            "track_target",
-            forward_speed,
-            -vz,
-            yaw_rate,
-            target_ratio=target_ratio,
-            target_depth=target_depth,
+    def _build_safety_map(self, depth_band):
+        values = depth_band[np.isfinite(depth_band)]
+        if values.size == 0:
+            return np.zeros_like(depth_band, dtype=np.float32)
+
+        low = float(np.percentile(values, 5.0))
+        high = float(np.percentile(values, 95.0))
+        if abs(high - low) < 1e-6:
+            normalized = np.zeros_like(depth_band, dtype=np.float32)
+        else:
+            normalized = np.clip((depth_band.astype(np.float32) - low) / (high - low), 0.0, 1.0)
+
+        if self.depth_relative_mode == "larger_is_closer":
+            return 1.0 - normalized
+        return normalized
+
+    def _compute_cell_clearance(self, cell):
+        if cell.size == 0:
+            return 0.0
+
+        values = cell[np.isfinite(cell)]
+        if values.size == 0:
+            return 0.0
+
+        far_score = float(np.percentile(values, self.depth_far_percentile))
+        open_score = float(np.mean(values > self.depth_near_threshold))
+        return clamp(0.65 * far_score + 0.35 * open_score, 0.0, 1.0)
+
+    def _apply_target_proximity_slowdown(
+        self,
+        forward_scale,
+        proximity_score,
+        target_center_offset_norm,
+    ):
+        if proximity_score is None:
+            return forward_scale
+
+        if target_center_offset_norm > (self.target_stop_max_center_offset_ratio * 1.35):
+            return forward_scale
+
+        if proximity_score <= self.target_proximity_slowdown_threshold:
+            return forward_scale
+
+        proximity = clamp(
+            (proximity_score - self.target_proximity_slowdown_threshold)
+            / max(
+                self.target_proximity_stop_threshold - self.target_proximity_slowdown_threshold,
+                1e-6,
+            ),
+            0.0,
+            1.0,
+        )
+        slowdown_scale = 1.0 - 0.85 * proximity
+        return clamp(
+            forward_scale * slowdown_scale,
+            self.avoidance_min_forward_scale * 0.55,
+            1.0,
         )
 
-    def _compute_obstacle_avoidance(self, depth_map, bbox):
-        if depth_map is None:
-            return 0.5, 0.0
+    def _estimate_target_proximity(self, depth_map, bbox, target_depth):
+        if (
+            depth_map is None
+            or target_depth is None
+            or self.depth_relative_mode != "larger_is_closer"
+        ):
+            return {"score": None, "ratio": None}
 
-        height, width = depth_map.shape[:2]
-        band_top = int(height * 0.30)
-        band_bottom = int(height * 0.85)
-        center_slice = depth_map[band_top:band_bottom, :]
-        if center_slice.size == 0:
-            return 0.4, 0.0
+        height = depth_map.shape[0]
+        band_top = int(height * self.depth_band_top_ratio)
+        band_bottom = int(height * self.depth_band_bottom_ratio)
+        active_band = depth_map[band_top:band_bottom, :]
+        values = active_band[np.isfinite(active_band)]
+        if values.size == 0:
+            return {"score": None, "ratio": None}
 
-        thirds = np.array_split(center_slice, 3, axis=1)
-        scores = [
-            float(np.percentile(chunk, self.obstacle_depth_percentile))
-            if chunk.size > 0
-            else 0.0
-            for chunk in thirds
-        ]
+        global_low = float(
+            np.percentile(values, self.target_depth_global_low_percentile)
+        )
+        global_high = float(
+            np.percentile(values, self.target_depth_global_high_percentile)
+        )
+        depth_score = clamp(
+            (target_depth - global_low) / max(global_high - global_low, 1e-6),
+            0.0,
+            1.0,
+        )
 
-        max_score = max(scores) if scores else 0.0
-        if max_score <= 1e-6:
-            return 0.2, 0.0
+        global_mid = float(np.percentile(values, 50.0))
+        depth_ratio = target_depth / max(global_mid, 1e-6)
+        ratio_score = clamp(
+            (depth_ratio - 1.0) / max(self.target_depth_ratio_cap - 1.0, 1e-6),
+            0.0,
+            1.0,
+        )
 
-        normalized_scores = [score / max_score for score in scores]
-        center_score = normalized_scores[1]
+        score = clamp(0.7 * depth_score + 0.3 * ratio_score, 0.0, 1.0)
+        return {"score": score, "ratio": depth_ratio}
 
-        obstacle_scale = clamp(center_score, 0.15, 1.0)
-        best_index = int(np.argmax(scores))
+    def _smooth_forward_scale(self, previous, current):
+        blended = self._smooth_value(previous, current, self.command_smoothing_alpha)
+        delta = blended - previous
+        if delta < 0.0:
+            delta = max(delta, -self.forward_scale_decel_limit)
+        else:
+            delta = min(delta, self.forward_scale_accel_limit)
+        return clamp(previous + delta, 0.0, 1.0)
 
-        safe_turn = 0.0
-        if center_score < self.obstacle_block_threshold:
-            if best_index == 0:
-                safe_turn = -self.max_yaw_rate_deg * 0.45
-            elif best_index == 2:
-                safe_turn = self.max_yaw_rate_deg * 0.45
-            else:
-                safe_turn = 0.0
+    @staticmethod
+    def _smooth_value(previous, current, alpha):
+        alpha = clamp(alpha, 0.0, 1.0)
+        return (1.0 - alpha) * previous + alpha * current
 
-        return obstacle_scale, safe_turn
+    @staticmethod
+    def _weighted_percentile(values, weights, percentile):
+        if values.size == 0:
+            return 0.0
+        sorter = np.argsort(values)
+        sorted_values = values[sorter]
+        sorted_weights = weights[sorter]
+        cumulative = np.cumsum(sorted_weights)
+        total = cumulative[-1]
+        if total <= 1e-6:
+            return 0.0
+        threshold = (percentile / 100.0) * total
+        index = int(np.searchsorted(cumulative, threshold, side="left"))
+        index = max(0, min(index, sorted_values.size - 1))
+        return float(sorted_values[index])
 
     def _sample_bbox_depth(self, depth_map, bbox):
         if depth_map is None:
             return None
 
         x, y, w, h = bbox.as_xywh()
-        x0 = clamp(int(x + 0.25 * w), 0, depth_map.shape[1] - 1)
-        x1 = clamp(int(x + 0.75 * w), 0, depth_map.shape[1])
-        y0 = clamp(int(y + 0.25 * h), 0, depth_map.shape[0] - 1)
-        y1 = clamp(int(y + 0.75 * h), 0, depth_map.shape[0])
+        cx, cy = bbox.center()
+        sample_w = max(2, int(round(w * self.target_depth_context_scale)))
+        sample_h = max(2, int(round(h * self.target_depth_context_scale)))
+        x0 = clamp(int(round(cx - sample_w / 2.0)), 0, depth_map.shape[1] - 1)
+        x1 = clamp(int(round(cx + sample_w / 2.0)), 0, depth_map.shape[1])
+        y0 = clamp(int(round(cy - sample_h / 2.0)), 0, depth_map.shape[0] - 1)
+        y1 = clamp(int(round(cy + sample_h / 2.0)), 0, depth_map.shape[0])
         patch = depth_map[y0:y1, x0:x1]
         if patch.size == 0:
             return None
-        return float(np.percentile(patch, 60))
+        values = patch[np.isfinite(patch)]
+        if values.size == 0:
+            return None
+        return float(np.percentile(values, self.target_depth_sample_percentile))
 
     def _make_command(self, debug_label, vx, vz, yaw_rate, **extra):
         command = {

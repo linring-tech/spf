@@ -12,7 +12,10 @@ camera_name: "0"
 
 # Local Runtime
 decision_period: 0.02 # high-frequency local decision loop (~30Hz)
-depth_loop_delay: 0.10 # background relative-depth refresh period
+frame_loop_delay: 0.03 # raw RGB capture period for tracker/bbox
+depth_loop_delay: 0.12 # depth-anything refresh period
+tracker_period_sec: 0.015 # dedicated high-frequency tracker loop
+tracker_max_consecutive_failures: 6
 show_depth_window: true
 show_navigation_debug_window: true
 visualization_save_interval_sec: 1.0
@@ -39,6 +42,36 @@ depth_model_size: "vits"
 depth_relative_mode: "larger_is_closer"
 local_obstacle_depth_percentile: 70.0
 local_obstacle_block_threshold: 0.45
+depth_band_top_ratio: 0.28
+depth_band_bottom_ratio: 0.82
+depth_far_percentile: 75.0
+depth_near_threshold: 0.32
+avoidance_min_forward_scale: 0.22
+avoidance_clear_forward_scale: 0.85
+avoidance_turn_gain: 0.85
+avoidance_vertical_gain: 0.70
+avoidance_vertical_activation: 0.18
+target_yaw_mix: 0.65
+target_forward_mix: 0.35
+upward_clear_bias: 0.06
+downward_clear_bias: -0.02
+command_smoothing_alpha: 0.35
+forward_scale_decel_limit: 0.12
+forward_scale_accel_limit: 0.18
+yaw_bias_smoothing_alpha: 0.45
+vertical_bias_smoothing_alpha: 0.40
+target_proximity_slowdown_threshold: 0.72
+target_proximity_stop_threshold: 0.90
+target_stop_min_ratio: 0.005
+target_stop_max_center_offset_ratio: 0.40
+target_depth_global_low_percentile: 55.0
+target_depth_global_high_percentile: 92.0
+target_depth_ratio_cap: 3.0
+target_depth_context_scale: 1.8
+target_depth_sample_percentile: 78.0
+altitude_hold_deadband_m: 0.08
+altitude_hold_gain: 0.7
+altitude_hold_max_correction: 0.18
 
 # Wind Configuration (NED frame: North, East, Down in m/s)
 wind_x: 0.0

@@ -92,6 +92,7 @@ def main(args):
     show_navigation_debug_window = bool(
         config.get("show_navigation_debug_window", True)
     )
+    frame_loop_delay = float(config.get("frame_loop_delay", 0.03))
     depth_loop_delay = float(config.get("depth_loop_delay", 0.10))
     decision_period = float(config.get("decision_period", 1.0 / 30.0))
     monitor_period_sec = float(config.get("monitor_period_sec", 2.0))
@@ -136,7 +137,8 @@ def main(args):
             device="cuda" if torch.cuda.is_available() else "cpu",
             depth_mode=depth_mode,
             show_window=show_depth_window,
-            poll_interval=depth_loop_delay,
+            frame_poll_interval=frame_loop_delay,
+            depth_poll_interval=depth_loop_delay,
         )
         depth_runtime.start()
 
@@ -215,6 +217,7 @@ def main(args):
             airsim_controller.stop(
                 land=not mission_completed,
                 skip_hover=mission_completed and airsim_controller.goal_hovered,
+                keep_hover=mission_completed,
             )
         cv2.destroyAllWindows()
 

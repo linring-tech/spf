@@ -41,6 +41,11 @@ class AirSimNavigationRuntime:
         self.use_async_monitor = bool(config.get("monitor_agent_enabled", True))
         self.show_debug_window = bool(config.get("show_navigation_debug_window", True))
         self.decision_period = self.decision_agent.period
+        self.tracker_period = max(float(config.get("tracker_period_sec", 0.015)), 0.01)
+        self.tracker_max_consecutive_failures = max(
+            int(config.get("tracker_max_consecutive_failures", 6)),
+            1,
+        )
         self.visualization_dir = config.get(
             "navigation_visualization_dir",
             os.path.join("action_visualizations", time.strftime("%Y%m%d_%H%M%S")),
@@ -52,6 +57,7 @@ class AirSimNavigationRuntime:
         )
         self.running = False
         self._decision_thread = None
+        self._tracker_thread = None
         self._monitor_thread = None
         self._main_lock = threading.Lock()
         self._last_visualization_save_time = 0.0
@@ -88,7 +94,9 @@ class AirSimNavigationRuntime:
             self.state.monitor_status = "CONTINUE"
             self.state.monitor_reason = "initialized"
             self.state.start_requested = True
+            self.state.tracker_failure_count = 0
             self.state.initialized_once = True
+            self.state.altitude_hold_target_z = self.controller.get_odometry()["position"][2]
 
         print(
             "[NavigationRuntime] Initialized target bbox: "
@@ -106,7 +114,13 @@ class AirSimNavigationRuntime:
             name="airsim-decision-agent",
             daemon=True,
         )
+        self._tracker_thread = threading.Thread(
+            target=self._tracker_loop,
+            name="airsim-tracker-agent",
+            daemon=True,
+        )
         self._decision_thread.start()
+        self._tracker_thread.start()
 
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
@@ -119,6 +133,8 @@ class AirSimNavigationRuntime:
         self.running = False
         if self._decision_thread and self._decision_thread.is_alive():
             self._decision_thread.join(timeout=2.0)
+        if self._tracker_thread and self._tracker_thread.is_alive():
+            self._tracker_thread.join(timeout=2.0)
         if self._monitor_thread and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=2.0)
         if self.show_debug_window:
@@ -151,6 +167,7 @@ class AirSimNavigationRuntime:
         with self.state.lock:
             self.state.manual_stop_requested = True
             self.state.stop_requested = True
+            self.state.stop_reason = "manual_stop"
 
     def _decision_loop(self):
         while self.running and not self.controller.is_manual_stop_requested():
@@ -161,7 +178,6 @@ class AirSimNavigationRuntime:
                 time.sleep(self.decision_period)
                 continue
 
-            self._update_tracker(frame, frame_timestamp)
             command = self.decision_agent.compute_command(self.state, depth_map)
             self._apply_local_stop_conditions(command)
             self._publish_decision(command, depth_map)
@@ -172,6 +188,17 @@ class AirSimNavigationRuntime:
 
             elapsed = time.time() - started_at
             time.sleep(max(0.0, self.decision_period - elapsed))
+
+    def _tracker_loop(self):
+        while self.running and not self.controller.is_manual_stop_requested():
+            started_at = time.time()
+            frame, frame_timestamp = self.depth_runtime.get_latest_frame_packet()
+
+            if frame is not None:
+                self._update_tracker(frame, frame_timestamp)
+
+            elapsed = time.time() - started_at
+            time.sleep(max(0.0, self.tracker_period - elapsed))
 
     def _monitor_loop(self):
         while self.running and not self.controller.is_manual_stop_requested():
@@ -202,6 +229,7 @@ class AirSimNavigationRuntime:
                 self.state.monitor_reason = reason
                 if status in {"STOP", "LOST"}:
                     self.state.stop_requested = True
+                    self.state.stop_reason = f"monitor_{status.lower()}:{reason}"
 
             if status in {"STOP", "LOST"}:
                 print(f"[NavigationRuntime] Monitor requested {status}: {reason}")
@@ -216,14 +244,18 @@ class AirSimNavigationRuntime:
             self.state.latest_frame_timestamp = frame_timestamp
 
             if not ok or bbox is None:
-                self.state.tracker_status = "LOST"
+                self.state.tracker_failure_count += 1
                 self.state.tracker_confidence = float(score)
-                self.state.current_bbox = None
-                self.state.stop_requested = True
-                self.state.monitor_status = "LOST"
-                self.state.monitor_reason = "tracker_update_failed"
+                if self.state.tracker_failure_count >= self.tracker_max_consecutive_failures:
+                    self.state.tracker_status = "LOST"
+                    self.state.current_bbox = None
+                    self.state.stop_requested = True
+                    self.state.monitor_status = "LOST"
+                    self.state.monitor_reason = "tracker_update_failed"
+                    self.state.stop_reason = f"tracker_update_failed:{score:.3f}"
                 return
 
+            self.state.tracker_failure_count = 0
             self.state.current_bbox = bbox
             self.state.tracker_status = "TRACKING"
             self.state.tracker_confidence = float(score)
@@ -242,23 +274,30 @@ class AirSimNavigationRuntime:
                 self.state.stop_requested = True
                 self.state.monitor_status = "STOP"
                 self.state.monitor_reason = debug
+                self.state.stop_reason = f"decision_{debug}"
 
     def _publish_decision(self, command, depth_map):
+        odometry = self.controller.get_odometry()
+        corrected_vz = self._apply_altitude_hold_to_command(command, odometry)
+
         with self.state.lock:
             self.state.decision_debug = command.get("debug", "unknown")
             self.state.safe_forward_speed = command.get("vx", 0.0)
             self.state.safe_yaw_rate = command.get("yaw_rate", 0.0)
             self.state.target_depth_value = command.get("target_depth")
             stop_requested = self.state.stop_requested
+            stop_reason = self.state.stop_reason
 
         if stop_requested or self.controller.is_manual_stop_requested():
+            if stop_requested:
+                print(f"[NavigationRuntime] stop_motion_immediately reason={stop_reason}")
             self.controller.stop_motion_immediately()
             return
 
         self.controller.send_body_velocity(
             command.get("vx", 0.0),
             command.get("vy", 0.0),
-            command.get("vz", 0.0),
+            corrected_vz,
             yaw_rate=command.get("yaw_rate", 0.0),
             duration=self.decision_period,
         )
@@ -270,22 +309,55 @@ class AirSimNavigationRuntime:
             bbox = self.state.current_bbox
             tracker_status = self.state.tracker_status
             tracker_confidence = self.state.tracker_confidence
+            tracker_failure_count = self.state.tracker_failure_count
             monitor_status = self.state.monitor_status
             decision_debug = self.state.decision_debug
             target_depth = self.state.target_depth_value
+            stop_reason = self.state.stop_reason
+            altitude_hold_target_z = self.state.altitude_hold_target_z
+
+        frame_ts, depth_ts = self.depth_runtime.get_timestamps()
+        depth_lag = max(0.0, frame_ts - depth_ts) if frame_ts > 0.0 and depth_ts > 0.0 else 0.0
 
         if bbox is not None:
             x, y, w, h = bbox.as_xywh()
             cv2.rectangle(debug, (x, y), (x + w, y + h), (0, 255, 0), 2)
 
         lines = [
-            f"tracker={tracker_status} ({tracker_confidence:.2f})",
+            f"tracker={tracker_status} ({tracker_confidence:.2f}) fail={tracker_failure_count}",
             f"monitor={monitor_status}",
             f"decision={decision_debug}",
             f"cmd: vx={command.get('vx', 0.0):.2f}, vz={command.get('vz', 0.0):.2f}, yaw={command.get('yaw_rate', 0.0):.1f}",
+            f"depth_lag={depth_lag * 1000.0:.0f}ms",
+            f"stop_reason={stop_reason}",
         ]
+        if altitude_hold_target_z is not None:
+            lines.append(f"alt_hold_z={altitude_hold_target_z:.2f}")
+        if "center_clearance" in command:
+            lines.append(
+                "clear="
+                f"L{command.get('left_clearance', 0.0):.2f} "
+                f"C{command.get('center_clearance', 0.0):.2f} "
+                f"R{command.get('right_clearance', 0.0):.2f} "
+                f"U{command.get('upper_clearance', 0.0):.2f} "
+                f"D{command.get('lower_clearance', 0.0):.2f}"
+            )
+            lines.append(
+                "bias="
+                f"h{command.get('horizontal_bias', 0.0):.2f} "
+                f"vz={command.get('vertical_bias', 0.0):.2f} "
+                f"fwd={command.get('forward_scale', 0.0):.2f}"
+            )
+        if "grid_scores" in command:
+            lines.append(f"grid_scores={command.get('grid_scores')}")
         if target_depth is not None:
             lines.append(f"target_depth={target_depth:.3f} rel")
+        if command.get("target_proximity") is not None:
+            lines.append(
+                "target_proximity="
+                f"{command.get('target_proximity', 0.0):.2f} "
+                f"ratio={command.get('target_depth_ratio', 0.0):.2f}"
+            )
 
         y0 = 30
         for line in lines:
@@ -392,22 +464,55 @@ Rules (STRICT):
             bbox = self.state.current_bbox
             tracker_status = self.state.tracker_status
             tracker_confidence = self.state.tracker_confidence
+            tracker_failure_count = self.state.tracker_failure_count
             monitor_status = self.state.monitor_status
             decision_debug = self.state.decision_debug
             target_depth = self.state.target_depth_value
+            stop_reason = self.state.stop_reason
+            altitude_hold_target_z = self.state.altitude_hold_target_z
+
+        frame_ts, depth_ts = self.depth_runtime.get_timestamps()
+        depth_lag = max(0.0, frame_ts - depth_ts) if frame_ts > 0.0 and depth_ts > 0.0 else 0.0
 
         if bbox is not None:
             x, y, w, h = bbox.as_xywh()
             cv2.rectangle(image, (x, y), (x + w, y + h), (0, 255, 0), 2)
 
         lines = [
-            f"tracker={tracker_status} ({tracker_confidence:.2f})",
+            f"tracker={tracker_status} ({tracker_confidence:.2f}) fail={tracker_failure_count}",
             f"monitor={monitor_status}",
             f"decision={decision_debug}",
             f"cmd: vx={command.get('vx', 0.0):.2f}, vz={command.get('vz', 0.0):.2f}, yaw={command.get('yaw_rate', 0.0):.1f}",
+            f"depth_lag={depth_lag * 1000.0:.0f}ms",
+            f"stop_reason={stop_reason}",
         ]
+        if altitude_hold_target_z is not None:
+            lines.append(f"alt_hold_z={altitude_hold_target_z:.2f}")
+        if "center_clearance" in command:
+            lines.append(
+                "clear="
+                f"L{command.get('left_clearance', 0.0):.2f} "
+                f"C{command.get('center_clearance', 0.0):.2f} "
+                f"R{command.get('right_clearance', 0.0):.2f} "
+                f"U{command.get('upper_clearance', 0.0):.2f} "
+                f"D{command.get('lower_clearance', 0.0):.2f}"
+            )
+            lines.append(
+                "bias="
+                f"h{command.get('horizontal_bias', 0.0):.2f} "
+                f"vz={command.get('vertical_bias', 0.0):.2f} "
+                f"fwd={command.get('forward_scale', 0.0):.2f}"
+            )
+        if "grid_scores" in command:
+            lines.append(f"grid_scores={command.get('grid_scores')}")
         if target_depth is not None:
             lines.append(f"target_depth={target_depth:.3f} rel")
+        if command.get("target_proximity") is not None:
+            lines.append(
+                "target_proximity="
+                f"{command.get('target_proximity', 0.0):.2f} "
+                f"ratio={command.get('target_depth_ratio', 0.0):.2f}"
+            )
 
         y0 = 30
         for line in lines:
@@ -426,3 +531,25 @@ Rules (STRICT):
         save_path = os.path.join(self.visualization_dir, filename)
         cv2.imwrite(save_path, image)
         self._last_visualization_save_time = now
+
+    def _apply_altitude_hold_to_command(self, command, odometry):
+        with self.state.lock:
+            altitude_hold_target_z = self.state.altitude_hold_target_z
+
+        commanded_vz = float(command.get("vz", 0.0))
+        if altitude_hold_target_z is None:
+            return commanded_vz
+
+        current_z = float(odometry["position"][2])
+        z_error = altitude_hold_target_z - current_z
+        deadband = float(self.config.get("altitude_hold_deadband_m", 0.08))
+        gain = float(self.config.get("altitude_hold_gain", 0.7))
+        max_correction = float(self.config.get("altitude_hold_max_correction", 0.18))
+
+        if abs(z_error) < deadband:
+            return commanded_vz
+
+        correction = max(-max_correction, min(max_correction, gain * z_error))
+        max_vertical_speed = float(self.config.get("local_max_vertical_speed", 0.6))
+        corrected_vz = commanded_vz + correction
+        return max(-max_vertical_speed, min(max_vertical_speed, corrected_vz))

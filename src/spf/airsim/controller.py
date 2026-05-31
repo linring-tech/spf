@@ -53,12 +53,15 @@ class AirSimController:
         self.client.takeoffAsync().join()
         print("Takeoff complete")
 
-    def stop(self, land=True, skip_hover=False):
+    def stop(self, land=True, skip_hover=False, keep_hover=False):
         if hasattr(self, "key_listener") and self.key_listener.is_alive():
             self.key_listener.stop()
 
         if not skip_hover:
             self.hover()
+
+        if keep_hover:
+            return
 
         if land:
             self._safe_land()
@@ -101,6 +104,7 @@ class AirSimController:
         except Exception as e:
             print(f"[AirSimController] Zero velocity command failed: {e}")
 
+        self.goal_hovered = True
         self._safe_hover()
 
     def request_manual_stop(self):

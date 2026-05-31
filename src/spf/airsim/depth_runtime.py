@@ -52,15 +52,19 @@ class AirSimDepthRuntime:
         metric_dataset="hypersim",
         metric_max_depth=None,
         show_window=True,
-        poll_interval=0.03,
+        frame_poll_interval=0.03,
+        depth_poll_interval=0.10,
     ):
         self.camera_name = camera_name
         self.show_window = show_window
-        self.poll_interval = max(float(poll_interval), 0.01)
+        self.frame_poll_interval = max(float(frame_poll_interval), 0.01)
+        self.depth_poll_interval = max(float(depth_poll_interval), 0.02)
         self.depth_mode = depth_mode
 
-        self.client = airsim.MultirotorClient()
-        self.client.confirmConnection()
+        self.frame_client = airsim.MultirotorClient()
+        self.frame_client.confirmConnection()
+        self.depth_client = airsim.MultirotorClient()
+        self.depth_client.confirmConnection()
         self.depth_estimator = DepthEstimator(
             model_size=model_size,
             device=device,
@@ -70,30 +74,40 @@ class AirSimDepthRuntime:
         )
 
         self._stop_event = threading.Event()
-        self._thread = None
+        self._frame_thread = None
+        self._depth_thread = None
         self._data_lock = threading.Lock()
         self._latest_frame = None
         self._latest_depth = None
-        self._latest_timestamp = 0.0
+        self._latest_frame_timestamp = 0.0
+        self._latest_depth_timestamp = 0.0
         self._window_initialized = False
 
     def start(self):
-        if self._thread and self._thread.is_alive():
+        if self._frame_thread and self._frame_thread.is_alive():
             return
 
         self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run,
+        self._frame_thread = threading.Thread(
+            target=self._frame_loop,
+            name="airsim-frame-runtime",
+            daemon=True,
+        )
+        self._depth_thread = threading.Thread(
+            target=self._depth_loop,
             name="airsim-depth-runtime",
             daemon=True,
         )
-        self._thread.start()
+        self._frame_thread.start()
+        self._depth_thread.start()
 
     def stop(self):
         self._stop_event.set()
 
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        if self._frame_thread and self._frame_thread.is_alive():
+            self._frame_thread.join(timeout=2.0)
+        if self._depth_thread and self._depth_thread.is_alive():
+            self._depth_thread.join(timeout=2.0)
 
         self._destroy_window()
 
@@ -110,12 +124,23 @@ class AirSimDepthRuntime:
         with self._data_lock:
             frame = None if self._latest_frame is None else self._latest_frame.copy()
             depth_map = None if self._latest_depth is None else self._latest_depth.copy()
-            timestamp = self._latest_timestamp
-        return frame, depth_map, timestamp
+            frame_timestamp = self._latest_frame_timestamp
+            depth_timestamp = self._latest_depth_timestamp
+        return frame, depth_map, max(frame_timestamp, depth_timestamp)
+
+    def get_timestamps(self):
+        with self._data_lock:
+            return self._latest_frame_timestamp, self._latest_depth_timestamp
 
     def get_latest_frame(self):
         frame, _, _ = self.get_latest()
         return frame
+
+    def get_latest_frame_packet(self):
+        with self._data_lock:
+            frame = None if self._latest_frame is None else self._latest_frame.copy()
+            frame_timestamp = self._latest_frame_timestamp
+        return frame, frame_timestamp
 
     def get_latest_depth(self):
         _, depth_map, _ = self.get_latest()
@@ -131,20 +156,41 @@ class AirSimDepthRuntime:
         y = max(0, min(int(y), height - 1))
         return float(depth_map[y, x])
 
-    def _run(self):
+    def _frame_loop(self):
         while not self._stop_event.is_set():
             try:
-                frame = capture_airsim_image(self.client, self.camera_name)
+                frame = capture_airsim_image(self.frame_client, self.camera_name)
                 if frame is None:
-                    time.sleep(self.poll_interval)
+                    time.sleep(self.frame_poll_interval)
                     continue
-
-                depth_map = self.depth_estimator.get_depth_map(frame)
+                timestamp = time.time()
 
                 with self._data_lock:
                     self._latest_frame = frame.copy()
+                    self._latest_frame_timestamp = timestamp
+
+            except Exception as e:
+                print(f"[AirSimDepthRuntime] Background frame update failed: {e}")
+                time.sleep(0.1)
+
+            time.sleep(self.frame_poll_interval)
+
+    def _depth_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                with self._data_lock:
+                    frame = None if self._latest_frame is None else self._latest_frame.copy()
+
+                if frame is None:
+                    time.sleep(self.depth_poll_interval)
+                    continue
+
+                depth_map = self.depth_estimator.get_depth_map(frame)
+                timestamp = time.time()
+
+                with self._data_lock:
                     self._latest_depth = depth_map.copy()
-                    self._latest_timestamp = time.time()
+                    self._latest_depth_timestamp = timestamp
 
                 if self.show_window and not self._render_depth(depth_map):
                     print(
@@ -156,7 +202,7 @@ class AirSimDepthRuntime:
                 print(f"[AirSimDepthRuntime] Background depth update failed: {e}")
                 time.sleep(0.1)
 
-            time.sleep(self.poll_interval)
+            time.sleep(self.depth_poll_interval)
 
         self._destroy_window()
         print("[AirSimDepthRuntime] Stopped.")
